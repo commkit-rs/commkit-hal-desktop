@@ -1,0 +1,18 @@
+[package]
+name = "commkit-hal-desktop"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+description = "Desktop UART device access and enumeration for commkit"
+repository = "https://github.com/commkit-rs/commkit-hal-desktop"
+readme = "README.md"
+
+authors = ["Nick Daria <contact@nickdaria.com>"]
+categories = ["hardware-support"]
+keywords = ["uart", "serial", "desktop", "windows"]
+
+[dependencies]
+commkit = { path = "../commkit", version = "0.1.0" }
+commkit-link-uart = { path = "../commkit-link-uart", version = "0.1.0" }
+serialport = { version = "4.10", default-features = false }
