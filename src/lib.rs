@@ -1,5 +1,10 @@
-//! Desktop serial devices with commkit packet I/O. Protocol framing stays above the HAL.
+//! Desktop interface discovery, UART and CAN I/O.
+mod discovery;
 mod native;
+#[cfg(all(target_os = "linux", feature = "socketcan"))]
+pub mod socketcan;
 pub mod uart;
+
+pub use discovery::{Discovery, DiscoveryError, Interface, InterfaceKind, enumerate_interfaces};
 pub use serialport::{SerialPortInfo, SerialPortType, UsbPortInfo};
 pub use uart::{DesktopSerial, SerialIo, SerialStream, UartDevice, UartLink, enumerate};

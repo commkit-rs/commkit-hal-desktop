@@ -4,15 +4,24 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 
-description = "Desktop UART device access and enumeration for commkit"
+description = "Desktop communication interface discovery and UART access for commkit"
 repository = "https://github.com/commkit-rs/commkit-hal-desktop"
 readme = "README.md"
 
 authors = ["Nick Daria <contact@nickdaria.com>"]
 categories = ["hardware-support"]
-keywords = ["uart", "serial", "desktop", "windows"]
+keywords = ["uart", "serial", "can", "desktop", "windows"]
+
+[features]
+default = ["socketcan"]
+socketcan = ["dep:commkit-link-can", "dep:socketcan", "dep:nix"]
 
 [dependencies]
 commkit = { path = "../commkit", version = "0.1.0" }
 commkit-link-uart = { path = "../commkit-link-uart", version = "0.1.0" }
 serialport = { version = "4.10", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+commkit-link-can = { path = "../commkit-link-can", version = "0.1.0", optional = true }
+socketcan = { version = "4", default-features = false, features = ["netlink"], optional = true }
+nix = { version = "0.31", features = ["net"], optional = true }
