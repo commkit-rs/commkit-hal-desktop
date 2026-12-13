@@ -20,6 +20,9 @@ pub trait SerialIo: Read + Write {
     fn bytes_to_read(&self) -> io::Result<u32>;
     fn bytes_to_write(&self) -> io::Result<u32>;
     fn clear(&self) -> io::Result<()>;
+    fn set_baud(&mut self, _baud: u32) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
 }
 
 impl SerialIo for Box<dyn serialport::SerialPort> {
@@ -28,6 +31,9 @@ impl SerialIo for Box<dyn serialport::SerialPort> {
     }
     fn bytes_to_write(&self) -> io::Result<u32> {
         self.as_ref().bytes_to_write().map_err(io::Error::other)
+    }
+    fn set_baud(&mut self, baud: u32) -> io::Result<()> {
+        self.as_mut().set_baud_rate(baud).map_err(io::Error::other)
     }
     fn clear(&self) -> io::Result<()> {
         self.as_ref()
@@ -77,7 +83,10 @@ impl DesktopSerial {
             .stop_bits(stop_bits)
             .parity(parity)
             .flow_control(serialport::FlowControl::None)
-            .timeout(Duration::from_millis(10))
+            // Windows applies this timeout to the entire write, including wire time.
+            .timeout(Duration::from_millis(
+                100 + (CAPACITY as u64 * 12_000).div_ceil(config.baud_rate as u64),
+            ))
             .open()
             .map_err(io::Error::other)?;
         Self::from_port(port)
@@ -242,6 +251,15 @@ impl<S: SerialIo, const N: usize> UartLink<S, N> {
     pub fn clear(&mut self) -> io::Result<()> {
         self.0.cancel_tx();
         self.0.inner().clear()
+    }
+    pub fn set_baud(&mut self, baud: u32) -> io::Result<()> {
+        if baud == 0 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        if !self.0.drained() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        self.inner().set_baud(baud)
     }
     pub fn check_connection(&self) -> io::Result<()> {
         match self.0.stream().serial.bytes_to_read() {

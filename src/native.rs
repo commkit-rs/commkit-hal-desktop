@@ -16,9 +16,10 @@ struct State {
 enum Command {
     Write(Vec<u8>),
     Clear(mpsc::Sender<io::Result<()>>),
+    SetBaud(u32, mpsc::Sender<io::Result<()>>),
 }
 
-/// OS I/O runs on a worker. Only open and explicit clear wait for control operations.
+/// OS I/O runs on a worker. Only open, clear and baud changes wait for control operations.
 pub struct NativePort {
     commands: mpsc::SyncSender<Command>,
     state: Arc<Mutex<State>>,
@@ -86,6 +87,9 @@ fn run(
                 port.flush()?;
                 shared.lock().unwrap().queued = 0;
             }
+            Ok(Command::SetBaud(baud, reply)) => {
+                let _ = reply.send(port.set_baud(baud));
+            }
             Ok(Command::Clear(reply)) => {
                 let result = port.clear();
                 shared.lock().unwrap().rx.clear();
@@ -135,6 +139,13 @@ impl SerialIo for NativePort {
     }
     fn bytes_to_write(&self) -> io::Result<u32> {
         Ok(self.state(false)?.queued)
+    }
+    fn set_baud(&mut self, baud: u32) -> io::Result<()> {
+        let (tx, rx) = mpsc::channel();
+        self.commands
+            .send(Command::SetBaud(baud, tx))
+            .map_err(|_| io::ErrorKind::BrokenPipe)?;
+        rx.recv().map_err(|_| io::ErrorKind::BrokenPipe)?
     }
     fn clear(&self) -> io::Result<()> {
         let (tx, rx) = mpsc::channel();
