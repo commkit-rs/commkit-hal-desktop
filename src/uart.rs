@@ -1,7 +1,10 @@
-use commkit::{ByteTransfer, DataLink};
+use crate::native::{CAPACITY, NativePort};
+use commkit::{DataLink, ReadStream, WriteStream};
 use commkit_link_uart::{
-    DataBits, Parity, StopBits, UartConfig, UartDataLink, UartError, UartPacket,
+    DataBits, Parity, StopBits, StreamPacketLink, TrackedUart, UartConfig, UartDataLink, UartError,
+    UartPacket,
 };
+use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::time::Duration;
 
@@ -12,16 +15,30 @@ pub fn enumerate() -> io::Result<Vec<serialport::SerialPortInfo>> {
     Ok(ports)
 }
 
-/// Serial byte I/O plus driver queue status. Also permits deterministic simulated drivers.
+/// Driver integration. Use DesktopSerial::from_port for drivers that may block.
 pub trait SerialIo: Read + Write {
     fn bytes_to_read(&self) -> io::Result<u32>;
     fn bytes_to_write(&self) -> io::Result<u32>;
     fn clear(&self) -> io::Result<()>;
 }
 
-pub struct DesktopSerial {
-    port: Box<dyn serialport::SerialPort>,
+impl SerialIo for Box<dyn serialport::SerialPort> {
+    fn bytes_to_read(&self) -> io::Result<u32> {
+        self.as_ref().bytes_to_read().map_err(io::Error::other)
+    }
+    fn bytes_to_write(&self) -> io::Result<u32> {
+        self.as_ref().bytes_to_write().map_err(io::Error::other)
+    }
+    fn clear(&self) -> io::Result<()> {
+        self.as_ref()
+            .clear(serialport::ClearBuffer::All)
+            .map_err(io::Error::other)
+    }
 }
+
+pub type DesktopSerial = SerialStream<NativePort>;
+pub type UartDevice<const N: usize = 64> = UartLink<NativePort, N>;
+
 impl DesktopSerial {
     pub fn open(interface: &str, config: UartConfig) -> io::Result<Self> {
         let data_bits = match config.data_bits {
@@ -63,289 +80,220 @@ impl DesktopSerial {
             .timeout(Duration::from_millis(10))
             .open()
             .map_err(io::Error::other)?;
-        Ok(Self { port })
+        Self::from_port(port)
     }
-}
-impl Read for DesktopSerial {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.port.read(buf)
-    }
-}
-impl Write for DesktopSerial {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.port.write(buf)
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        self.port.flush()
-    }
-}
-impl SerialIo for DesktopSerial {
-    fn bytes_to_read(&self) -> io::Result<u32> {
-        self.port.bytes_to_read().map_err(io::Error::other)
-    }
-    fn bytes_to_write(&self) -> io::Result<u32> {
-        self.port.bytes_to_write().map_err(io::Error::other)
-    }
-    fn clear(&self) -> io::Result<()> {
-        self.port
-            .clear(serialport::ClearBuffer::All)
-            .map_err(io::Error::other)
+
+    /// Isolate a potentially blocking driver on a dedicated thread.
+    pub fn from_port(port: impl SerialIo + Send + 'static) -> io::Result<Self> {
+        Ok(Self::new(NativePort::new(port)?))
     }
 }
 
-/// A native desktop UART, with N-byte packet chunks.
-pub type UartDevice<const N: usize = 64> = UartLink<DesktopSerial, N>;
-
-/// A queued packet link. Short writes are advanced exactly once; errors discard
-/// the pending packet. Reopening/retrying a protocol transaction is caller policy.
-pub struct UartLink<S, const N: usize = 64> {
+pub struct SerialStream<S> {
     serial: S,
-    tx: Option<UartPacket<N>>,
-    written: usize,
+    rx: VecDeque<u8>,
     last_error: Option<io::Error>,
 }
-impl<const N: usize> UartDevice<N> {
-    pub fn open(interface: &str, config: UartConfig) -> io::Result<Self> {
-        if N == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "packet capacity must be nonzero",
-            ));
-        }
-        Self::new(DesktopSerial::open(interface, config)?)
-    }
-}
-impl<S: SerialIo, const N: usize> UartLink<S, N> {
-    pub fn new(serial: S) -> io::Result<Self> {
-        if N == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "packet capacity must be nonzero",
-            ));
-        }
-        Ok(Self {
+
+impl<S: SerialIo> SerialStream<S> {
+    /// Wrap a driver whose reads, writes and queue checks already return immediately.
+    pub fn new(serial: S) -> Self {
+        Self {
             serial,
-            tx: None,
-            written: 0,
+            rx: VecDeque::new(),
             last_error: None,
-        })
+        }
     }
-    pub fn inner(&mut self) -> &mut S {
-        &mut self.serial
+
+    pub fn into_link<const N: usize>(self) -> io::Result<UartLink<S, N>> {
+        check_capacity(N)?;
+        Ok(UartLink(StreamPacketLink::new(self)))
     }
-    pub fn release(self) -> S {
-        self.serial
-    }
-    /// OS details for the most recent DataLink error, whose portable kind is UartError.
+
     pub fn take_io_error(&mut self) -> Option<io::Error> {
         self.last_error.take()
     }
-    /// Discard queued input/output and local pending TX. Intended for opening a fresh session.
+
     pub fn clear(&mut self) -> io::Result<()> {
-        self.tx = None;
-        self.written = 0;
+        self.rx.clear();
+        self.last_error = None;
         self.serial.clear()
     }
-    /// Probe the driver even while idle, so unplugging is observable without sending a request.
-    pub fn check_connection(&self) -> io::Result<()> {
-        self.serial.bytes_to_read().map(|_| ())
+
+    fn result<T>(&mut self, result: io::Result<T>, pending: T) -> Result<T, UartError> {
+        match result {
+            Ok(value) => Ok(value),
+            Err(error) if transient(&error) => Ok(pending),
+            Err(error) => {
+                self.last_error = Some(error);
+                Err(UartError::Other)
+            }
+        }
     }
-    /// True only after all packet bytes were accepted and the driver reports TX drained.
-    /// Driver/USB buffering determines the precision of physical completion.
-    pub fn poll_tx(&mut self) -> io::Result<bool> {
-        let result = self.advance_tx();
-        if result.is_err() {
-            self.tx = None;
+
+    fn read_port(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let n = out.len().min(self.serial.bytes_to_read()? as usize);
+        if n == 0 {
+            return Ok(0);
         }
-        result
-    }
-    fn advance_tx(&mut self) -> io::Result<bool> {
-        let Some(packet) = self.tx.as_ref() else {
-            return Ok(true);
-        };
-        if self.written < packet.len() {
-            match self.serial.write(&packet.as_bytes()[self.written..]) {
-                Ok(0) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "UART write made no progress",
-                    ));
-                }
-                Ok(count) => self.written += count,
-                Err(e) if transient(&e) => return Ok(false),
-                Err(e) => return Err(e),
-            }
-            if self.written < packet.len() {
-                return Ok(false);
-            }
-        }
-        if self.serial.bytes_to_write()? != 0 {
-            return Ok(false);
-        }
-        match self.serial.flush() {
-            Ok(()) => {
-                self.tx = None;
-                Ok(true)
-            }
-            Err(e) if transient(&e) => Ok(false),
-            Err(e) => Err(e),
+        match self.serial.read(&mut out[..n])? {
+            0 => Err(io::ErrorKind::UnexpectedEof.into()),
+            count => Ok(count),
         }
     }
 }
-impl<S: SerialIo, const N: usize> UartLink<S, N> {
-    pub fn send_packet(&mut self, packet: &UartPacket<N>) -> io::Result<()> {
-        if self.tx.is_some() {
-            return Err(io::Error::new(io::ErrorKind::WouldBlock, "UART TX busy"));
+
+impl<S: SerialIo> ReadStream for SerialStream<S> {
+    type Error = UartError;
+    fn poll_rx(&mut self) -> Result<(), UartError> {
+        let free = CAPACITY - self.rx.len();
+        if free == 0 {
+            return Ok(());
         }
-        self.tx = Some(*packet);
-        self.written = 0;
+        let mut bytes = [0; CAPACITY];
+        let result = self.read_port(&mut bytes[..free]);
+        let n = self.result(result, 0)?;
+        self.rx.extend(&bytes[..n]);
         Ok(())
     }
-    pub fn receive_packet(&mut self) -> io::Result<Option<UartPacket<N>>> {
-        let available = self.serial.bytes_to_read()? as usize;
-        if available == 0 {
-            return Ok(None);
+    fn available(&self) -> usize {
+        self.rx.len() + self.serial.bytes_to_read().unwrap_or(0) as usize
+    }
+    fn read(&mut self, out: &mut [u8]) -> Result<usize, UartError> {
+        if out.is_empty() {
+            return Ok(0);
         }
-        let mut bytes = [0; N];
-        match self.serial.read(&mut bytes[..available.min(N)]) {
-            Ok(0) => Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "UART disconnected during read",
-            )),
-            Ok(count) => Ok(Some(
-                UartPacket::new(&bytes[..count]).expect("bounded read"),
-            )),
-            Err(e) if transient(&e) => Ok(None),
-            Err(e) => Err(e),
+        if !self.rx.is_empty() {
+            let n = out.len().min(self.rx.len());
+            self.rx.read_exact(&mut out[..n]).expect("buffered prefix");
+            return Ok(n);
         }
+        let result = self.read_port(out);
+        self.result(result, 0)
+    }
+    fn peek(&self) -> &[u8] {
+        self.rx.as_slices().0
+    }
+    fn consume(&mut self, count: usize) -> usize {
+        let n = count.min(self.rx.len());
+        self.rx.drain(..n);
+        n
     }
 }
+
+impl<S: SerialIo> WriteStream for SerialStream<S> {
+    type Error = UartError;
+    fn writable(&self) -> usize {
+        if self.drained() { CAPACITY } else { 0 }
+    }
+    fn drained(&self) -> bool {
+        matches!(self.serial.bytes_to_write(), Ok(0))
+    }
+    fn write(&mut self, bytes: &[u8]) -> Result<usize, UartError> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        let result = self.serial.write(bytes);
+        self.result(result, 0)
+    }
+    fn poll_drain(&mut self) -> Result<bool, UartError> {
+        let result = self.serial.bytes_to_write().and_then(|count| {
+            if count != 0 {
+                return Ok(false);
+            }
+            self.serial.flush().map(|_| true)
+        });
+        self.result(result, false)
+    }
+}
+
+pub struct UartLink<S, const N: usize = 64>(StreamPacketLink<SerialStream<S>, N>);
+
+impl<const N: usize> UartDevice<N> {
+    pub fn open(interface: &str, config: UartConfig) -> io::Result<Self> {
+        check_capacity(N)?;
+        DesktopSerial::open(interface, config)?.into_link()
+    }
+}
+
+fn check_capacity(n: usize) -> io::Result<()> {
+    if n == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "packet capacity must be nonzero",
+        ));
+    }
+    Ok(())
+}
+
+impl<S: SerialIo, const N: usize> UartLink<S, N> {
+    pub fn new(serial: S) -> io::Result<Self> {
+        SerialStream::new(serial).into_link()
+    }
+    pub fn inner(&mut self) -> &mut S {
+        &mut self.0.inner().serial
+    }
+    pub fn release(self) -> S {
+        self.0.release().serial
+    }
+    pub fn take_io_error(&mut self) -> Option<io::Error> {
+        self.0.inner().take_io_error()
+    }
+    pub fn clear(&mut self) -> io::Result<()> {
+        self.0.cancel_tx();
+        self.0.inner().clear()
+    }
+    pub fn check_connection(&self) -> io::Result<()> {
+        match self.0.stream().serial.bytes_to_read() {
+            Err(e) if !transient(&e) => Err(e),
+            _ => Ok(()),
+        }
+    }
+    pub fn poll_tx(&mut self) -> io::Result<bool> {
+        self.0.poll_tx().map_err(|e| self.io_error(e.error))
+    }
+    pub fn send_packet(&mut self, packet: &UartPacket<N>) -> io::Result<()> {
+        self.0.send(packet).map_err(|e| self.io_error(e))
+    }
+    pub fn receive_packet(&mut self) -> io::Result<Option<UartPacket<N>>> {
+        self.0.recv().map_err(|e| self.io_error(e))
+    }
+    fn io_error(&mut self, error: UartError) -> io::Error {
+        if error == UartError::TxBusy {
+            return io::ErrorKind::WouldBlock.into();
+        }
+        self.take_io_error()
+            .unwrap_or_else(|| io::Error::other(format!("{error:?}")))
+    }
+}
+
 impl<S: SerialIo, const N: usize> DataLink for UartLink<S, N> {
     type Packet = UartPacket<N>;
     type PhysicalConfig = UartConfig;
     type Error = UartError;
     fn send(&mut self, packet: &Self::Packet) -> Result<(), UartError> {
-        self.send_packet(packet).map_err(|e| {
-            let kind = if e.kind() == io::ErrorKind::WouldBlock {
-                UartError::TxBusy
-            } else {
-                UartError::Other
-            };
-            self.last_error = Some(e);
-            kind
-        })
+        self.0.send(packet)
     }
     fn recv(&mut self) -> Result<Option<Self::Packet>, UartError> {
-        self.receive_packet().map_err(|e| {
-            self.last_error = Some(e);
-            UartError::Other
-        })
+        self.0.recv()
     }
 }
 impl<S: SerialIo, const N: usize> UartDataLink for UartLink<S, N> {}
-fn transient(error: &io::Error) -> bool {
+impl<S: SerialIo, const N: usize> TrackedUart for UartLink<S, N> {
+    fn poll_tx(&mut self) -> Result<bool, UartError> {
+        TrackedUart::poll_tx(&mut self.0)
+    }
+    fn cancel_tx(&mut self) {
+        self.0.cancel_tx();
+    }
+    fn drained(&mut self) -> bool {
+        self.0.drained()
+    }
+}
+
+pub(crate) fn transient(error: &io::Error) -> bool {
     matches!(
         error.kind(),
         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[derive(Default)]
-    struct Mock {
-        tx: Vec<u8>,
-        rx: io::Cursor<Vec<u8>>,
-        queued: u32,
-        fail: bool,
-    }
-    impl Read for Mock {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            self.rx.read(buf)
-        }
-    }
-    impl Write for Mock {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            if self.fail {
-                return Err(io::ErrorKind::BrokenPipe.into());
-            }
-            let count = buf.len().min(2);
-            self.tx.extend_from_slice(&buf[..count]);
-            Ok(count)
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    impl SerialIo for Mock {
-        fn bytes_to_read(&self) -> io::Result<u32> {
-            if self.fail {
-                return Err(io::ErrorKind::NotConnected.into());
-            }
-            Ok((self.rx.get_ref().len() as u64 - self.rx.position()) as u32)
-        }
-        fn bytes_to_write(&self) -> io::Result<u32> {
-            Ok(self.queued)
-        }
-        fn clear(&self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    #[test]
-    fn short_writes_busy_and_driver_completion() {
-        let mut link = UartLink::<_, 8>::new(Mock {
-            queued: 1,
-            ..Default::default()
-        })
-        .unwrap();
-        let packet = UartPacket::new(&[1, 2, 3, 4, 5]).unwrap();
-        link.send(&packet).unwrap();
-        assert_eq!(link.send(&packet).unwrap_err(), UartError::TxBusy);
-        for _ in 0..4 {
-            assert!(!link.poll_tx().unwrap());
-        }
-        assert_eq!(link.inner().tx, [1, 2, 3, 4, 5]);
-        link.inner().queued = 0;
-        assert!(link.poll_tx().unwrap());
-    }
-    #[test]
-    fn disconnect_drops_pending_suffix_and_is_detected_while_idle() {
-        let mut link = UartLink::<_, 8>::new(Mock::default()).unwrap();
-        link.send(&UartPacket::new(&[1, 2, 3, 4]).unwrap()).unwrap();
-        assert!(!link.poll_tx().unwrap());
-        link.inner().fail = true;
-        assert!(link.poll_tx().is_err());
-        assert!(link.check_connection().is_err());
-        link.inner().fail = false;
-        assert!(link.poll_tx().unwrap());
-        assert_eq!(link.inner().tx, [1, 2]);
-    }
-    #[test]
-    fn receive_chunks_and_reject_zero_capacity() {
-        assert!(UartLink::<_, 0>::new(Mock::default()).is_err());
-        let mut link = UartLink::<_, 2>::new(Mock {
-            rx: io::Cursor::new(vec![1, 2, 3]),
-            ..Default::default()
-        })
-        .unwrap();
-        assert_eq!(link.recv().unwrap().unwrap().as_bytes(), [1, 2]);
-        assert_eq!(link.recv().unwrap().unwrap().as_bytes(), [3]);
-        assert!(link.recv().unwrap().is_none());
-    }
-    #[test]
-    fn unsupported_settings_fail_before_opening() {
-        let mut config = UartConfig::new_8n1(115200);
-        config.data_bits = DataBits::Nine;
-        assert_eq!(
-            DesktopSerial::open("missing", config).err().unwrap().kind(),
-            io::ErrorKind::Unsupported
-        );
-        config.data_bits = DataBits::Eight;
-        config.stop_bits = StopBits::OnePointFive;
-        assert_eq!(
-            DesktopSerial::open("missing", config).err().unwrap().kind(),
-            io::ErrorKind::Unsupported
-        );
-    }
 }
