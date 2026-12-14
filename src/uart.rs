@@ -10,8 +10,59 @@ use std::time::Duration;
 
 /// Enumerate OS serial interfaces, including USB identification where available.
 pub fn enumerate() -> io::Result<Vec<serialport::SerialPortInfo>> {
+    #[cfg(target_os = "linux")]
+    let mut ports = linux_ports()?;
+    #[cfg(not(target_os = "linux"))]
     let mut ports = serialport::available_ports().map_err(io::Error::other)?;
     ports.sort_by(|a, b| a.port_name.cmp(&b.port_name));
+    Ok(ports)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_ports() -> io::Result<Vec<serialport::SerialPortInfo>> {
+    use std::{fs, os::unix::fs::FileTypeExt};
+
+    // serialport's sysfs backend assumes this directory can be read, and
+    // skips USB ports whose device metadata isn't visible in a container.
+    let mut ports = if fs::read_dir("/sys/class/tty").is_ok() {
+        serialport::available_ports().map_err(io::Error::other)?
+    } else {
+        Vec::new()
+    };
+    for entry in fs::read_dir("/dev")? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let serial = ["ttyUSB", "ttyACM", "ttyAMA", "ttyTHS", "ttyS", "rfcomm"]
+            .iter()
+            .any(|prefix| {
+                name.strip_prefix(prefix)
+                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+            });
+        // Read the node itself: bind mounts can cover a regular directory entry.
+        if !serial
+            || !entry
+                .path()
+                .metadata()
+                .is_ok_and(|m| m.file_type().is_char_device())
+        {
+            continue;
+        }
+        // The 8250 driver also creates ttyS nodes for unused slots (PORT_UNKNOWN).
+        if name.starts_with("ttyS")
+            && fs::read_to_string(format!("/sys/class/tty/{name}/type"))
+                .is_ok_and(|kind| kind.trim() == "0")
+        {
+            continue;
+        }
+        let port_name = format!("/dev/{name}");
+        if !ports.iter().any(|p| p.port_name == port_name) {
+            ports.push(serialport::SerialPortInfo {
+                port_name,
+                port_type: serialport::SerialPortType::Unknown,
+            });
+        }
+    }
     Ok(ports)
 }
 
