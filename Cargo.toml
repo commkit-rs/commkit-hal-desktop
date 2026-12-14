@@ -1,13 +1,11 @@
 [package]
 name = "commkit-hal-desktop"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
-
-description = "Desktop communication interface discovery and UART access for commkit"
+description = "UART and SocketCAN interface commkit implementations for Windows/macOS/Linux"
 repository = "https://github.com/commkit-rs/commkit-hal-desktop"
 readme = "README.md"
-
 authors = ["Nick Daria <contact@nickdaria.com>"]
 categories = ["hardware-support"]
 keywords = ["uart", "serial", "can", "desktop", "windows"]
