@@ -358,6 +358,9 @@ impl<S: SerialIo, const N: usize> TrackedUart for UartLink<S, N> {
     fn drained(&mut self) -> bool {
         self.0.drained()
     }
+    fn poll_drain(&mut self) -> Result<bool, UartError> {
+        self.0.poll_drain()
+    }
 }
 
 pub(crate) fn transient(error: &io::Error) -> bool {
